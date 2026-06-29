@@ -6,7 +6,9 @@
 .DESCRIPTION
     Dual-mode script:
       * With -Launch  : headless mode used by the scheduled task. Reads the
-                        saved config and opens Chrome at the configured URL.
+                        saved config, opens Chrome at the configured URL, and
+                        then opens a new terminal window running this script
+                        interactively so the config menu is shown.
       * Without args  : interactive console.
                           - First run (not yet configured) -> setup wizard.
                           - Later runs                     -> menu state.
@@ -17,7 +19,8 @@
 
 .NOTES
     Mechanism : Windows Task Scheduler (task name 'ChromeAutoLauncher').
-    Trigger   : Startup = at boot ; Wakeup = at each logon.
+    Trigger   : Startup = at boot ;
+                Wakeup  = resume-from-sleep + workstation unlock + logon.
 #>
 
 param(
@@ -118,6 +121,15 @@ function Open-Chrome {
     return Start-Process -FilePath $ChromePath -ArgumentList $Url -PassThru
 }
 
+function Open-ConfigTerminal {
+    # Opens a NEW, visible PowerShell window running this script interactively
+    # (without -Launch), so the configuration menu is shown to the user.
+    # Used at startup/logon right after Chrome is opened.
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$ScriptPath`""
+    ) | Out-Null
+}
+
 function Invoke-LaunchTest {
     # The test case. Launches Chrome for real and asks the user to confirm.
     param(
@@ -160,6 +172,43 @@ function Test-IsElevated {
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function New-WakeupTriggerSet {
+    # Builds the 'Wakeup' trigger set so Chrome opens whenever you come back to
+    # the PC. New-ScheduledTaskTrigger can only express logon, so the resume and
+    # unlock triggers are built as raw CIM instances.
+    #   1) Logon                  - a fresh sign-in.
+    #   2) Workstation unlock     - you unlock the lock screen (already signed in).
+    #   3) Resume from sleep      - PC wakes from real sleep/hibernate
+    #                               (System log, Power-Troubleshooter, EventID 1).
+    $ns = 'ROOT\Microsoft\Windows\TaskScheduler'
+    $triggers = @()
+
+    # 1) Logon
+    $triggers += New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+
+    # 2) Workstation unlock (session state change; SessionUnlock = 8)
+    $sscClass = Get-CimClass -Namespace $ns -ClassName MSFT_TaskSessionStateChangeTrigger
+    $triggers += New-CimInstance -CimClass $sscClass -ClientOnly -Property @{
+        Enabled     = $true
+        StateChange = [uint32]8
+        Delay       = 'PT3S'
+        UserId      = "$env:USERDOMAIN\$env:USERNAME"
+    }
+
+    # 3) Resume from sleep / hibernate (Power-Troubleshooter event ID 1)
+    $evtClass = Get-CimClass -Namespace $ns -ClassName MSFT_TaskEventTrigger
+    $sub = "<QueryList><Query Id='0' Path='System'><Select Path='System'>" +
+           "*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and (EventID=1)]]" +
+           "</Select></Query></QueryList>"
+    $triggers += New-CimInstance -CimClass $evtClass -ClientOnly -Property @{
+        Enabled      = $true
+        Delay        = 'PT5S'
+        Subscription = $sub
+    }
+
+    return $triggers
+}
+
 function Register-Autostart {
     param(
         [Parameter(Mandatory)][ValidateSet('Startup', 'Logon')][string]$TriggerMode
@@ -183,7 +232,7 @@ function Register-Autostart {
     if ($TriggerMode -eq 'Startup') {
         $trigger = New-ScheduledTaskTrigger -AtStartup
     } else {
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $trigger = New-WakeupTriggerSet   # logon + unlock + resume-from-sleep
     }
 
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
@@ -234,7 +283,7 @@ function Read-TriggerMode {
     Write-Host ""
     Write-Host "Choose trigger mode:"
     Write-Host "  1) Startup  - run at boot (window becomes visible only after you log on)"
-    Write-Host "  2) Wakeup   - run at each logon / sign-in  (recommended for a visible browser)"
+    Write-Host "  2) Wakeup   - run on resume-from-sleep, unlock, AND logon  (recommended)"
     while ($true) {
         $sel = Read-Host "Selection [current: $Current]"
         switch ($sel) {
@@ -258,7 +307,7 @@ function Read-ChromeUrl {
 }
 
 # Friendly label for the trigger mode in the UI.
-function Get-ModeLabel { param([string]$Mode) if ($Mode -eq 'Logon') { 'Wakeup (logon)' } else { 'Startup (boot)' } }
+function Get-ModeLabel { param([string]$Mode) if ($Mode -eq 'Logon') { 'Wakeup (resume / unlock / logon)' } else { 'Startup (boot)' } }
 
 # ---------------------------------------------------------------------------
 # Apply-change helper: test -> on confirm save + (re)register
@@ -338,12 +387,12 @@ function Invoke-Menu {
 
         switch ($choice) {
             '1' {
+                # Always re-apply (re-register the task) so selecting a mode -
+                # even the current one - refreshes the registered triggers.
                 $newMode = Read-TriggerMode -Current $Config.TriggerMode
-                if ($newMode -ne $Config.TriggerMode -or -not (Get-ScheduledTaskSafe)) {
-                    $candidate = $Config.PSObject.Copy()
-                    $candidate.TriggerMode = $newMode
-                    if (Save-AndApply -Config $candidate) { $Config = $candidate }
-                }
+                $candidate = $Config.PSObject.Copy()
+                $candidate.TriggerMode = $newMode
+                if (Save-AndApply -Config $candidate) { $Config = $candidate }
             }
             '2' {
                 $newUrl = Read-ChromeUrl -Current $Config.Url
@@ -396,6 +445,8 @@ if ($Launch) {
         try { Open-Chrome -ChromePath $cfg.ChromePath -Url $cfg.Url | Out-Null }
         catch { }   # nothing to report to in headless mode
     }
+    # After Chrome is opened, pop a visible terminal showing the config menu.
+    try { Open-ConfigTerminal } catch { }
     return
 }
 

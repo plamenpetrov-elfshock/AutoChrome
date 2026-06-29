@@ -44,7 +44,14 @@ You choose *when* Chrome opens:
 | Mode | When it fires | Notes |
 |------|---------------|-------|
 | **Startup** | At machine boot | The task runs early, before an interactive desktop exists, so the Chrome *window* only becomes visible after you log on. |
-| **Wakeup**  | At each logon / sign-in | Recommended for an immediately-visible browser window. |
+| **Wakeup**  | Resume from sleep, **and** workstation unlock, **and** logon | Recommended. Covers every "I'm back at my PC" scenario, not just a fresh sign-in. |
+
+> **Important — "Wakeup" is not the same as a screen timeout.** It fires on a genuine
+> resume from sleep/hibernate, on unlocking the lock screen, or on a fresh logon. If the
+> PC merely turned its **monitor** off (display timeout) without sleeping, Windows emits
+> no wake event, so nothing fires. Wakeup is built from three Task Scheduler triggers:
+> a logon trigger, a session-unlock trigger (`SessionUnlock`), and an event trigger on
+> `Microsoft-Windows-Power-Troubleshooter` event ID 1 (system resumed from sleep).
 
 ### The configuration UI
 
@@ -79,7 +86,8 @@ a broken configuration.
   (`TriggerMode`, `Url`, `ChromePath`).
 - **A Windows Scheduled Task named `ChromeAutoLauncher`** — this is what Windows runs at
   the chosen trigger. Its action is the same script invoked with `-Launch`, which opens
-  Chrome silently and exits.
+  Chrome at the saved URL and then pops open a terminal window with the config menu, so
+  you can immediately change settings if you want.
 
 ---
 
@@ -91,7 +99,7 @@ The script decides what to do from its parameters:
 
 | Invocation | Behavior |
 |------------|----------|
-| `-Launch` | **Headless mode** used by the scheduled task. Reads the config and opens Chrome at the saved URL, then exits. No console output. |
+| `-Launch` | **Headless mode** used by the scheduled task. Reads the config, opens Chrome at the saved URL, then opens a new terminal window running this script interactively (so the config menu pops up), then exits. |
 | `-RegisterMode <Startup\|Logon>` / `-UnregisterOnly` | **Internal helper modes** — the script re-launches *itself* elevated with these flags to (un)register the scheduled task, because that step needs admin rights while the menu does not. |
 | *(no arguments)* | **Interactive mode** — see below. |
 
@@ -144,10 +152,17 @@ change requested
 ### Scheduled task management
 
 - `Register-Autostart` builds the task with `New-ScheduledTaskAction` (running
-  `powershell.exe ... -File <script> -Launch`), a trigger that is either
-  `New-ScheduledTaskTrigger -AtStartup` (Startup mode) or `-AtLogOn -User <you>`
-  (Wakeup mode), an interactive principal at `Limited` run level, and registers it with
-  `-Force` so re-configuring simply overwrites the old task.
+  `powershell.exe ... -File <script> -Launch`), an interactive principal at `Limited`
+  run level, and registers it with `-Force` so re-configuring simply overwrites the old
+  task. The trigger depends on the mode:
+  - **Startup** → `New-ScheduledTaskTrigger -AtStartup`.
+  - **Wakeup** → `New-WakeupTriggerSet`, an array of three triggers: a logon trigger
+    (`New-ScheduledTaskTrigger -AtLogOn`), plus two that `New-ScheduledTaskTrigger`
+    can't express and are therefore built as raw CIM instances —
+    `MSFT_TaskSessionStateChangeTrigger` (`StateChange = 8`, workstation unlock) and
+    `MSFT_TaskEventTrigger` subscribed to `Power-Troubleshooter` event ID 1 (resume from
+    sleep). The unlock/resume triggers carry a short `Delay` so networking is up before
+    Chrome launches.
 - If the current session is not elevated, it transparently re-launches the script with
   `-Verb RunAs` and the `-RegisterMode` flag to do just the registration.
 - `Unregister-Autostart` removes the task the same way (elevating with `-UnregisterOnly`
@@ -160,6 +175,38 @@ change requested
 - An unreadable config file falls back to sane defaults with a warning.
 - Headless `-Launch` mode swallows errors silently (there is no console to report to)
   and does nothing if the URL or Chrome path is invalid.
+
+---
+
+## Checking status / is it running?
+
+**Easiest:** run the script and choose menu option **5) Refresh status** — it shows the
+mode, URL, and whether auto-start is `ENABLED` or `disabled`.
+
+Or check directly from PowerShell:
+
+**Is the scheduled task registered (auto-start set up)?**
+```powershell
+Get-ScheduledTask -TaskName 'ChromeAutoLauncher'
+```
+Shows the task and its `State` if it exists, or an error if it was never registered.
+
+**What trigger is it using (Startup vs Logon)?**
+```powershell
+(Get-ScheduledTask -TaskName 'ChromeAutoLauncher').Triggers
+```
+
+**When did it last run, and did it succeed?**
+```powershell
+Get-ScheduledTaskInfo -TaskName 'ChromeAutoLauncher'
+```
+
+**Is Chrome itself currently running?**
+```powershell
+Get-Process -Name chrome -ErrorAction SilentlyContinue
+```
+Returns the Chrome processes if any are running, nothing if not. (This is the same check
+the launch test uses internally.)
 
 ---
 
